@@ -163,13 +163,27 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (error) {
-      const code = (error as { code?: string })?.code;
-      if (code === 'auth/popup-closed-by-user') {
+      console.error('Google sign-in error:', error);
+      const code = (error as { code?: string })?.code ?? '';
+      const host = window.location.hostname;
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         setAuthError(null);
       } else if (code === 'auth/popup-blocked') {
-        setAuthError('Sign-in popup was blocked by your browser. Please allow popups and try again.');
+        setAuthError('Sign-in popup was blocked by your browser. Please allow popups for this site and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          `Domain "${host}" is not authorized for Google sign-in yet. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`,
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setAuthError(
+          'Google sign-in is not enabled in Firebase Console. Enable Google under Authentication → Sign-in method.',
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setAuthError('Network error while contacting Google sign-in. Check your connection and try again.');
       } else {
-        setAuthError('Unable to complete Google sign-in. You can also explore the demo workspace.');
+        setAuthError(
+          `Unable to complete Google sign-in${code ? ` (${code})` : ''}. You can also explore the demo workspace.`,
+        );
       }
     } finally {
       setSigningIn(false);
@@ -688,6 +702,23 @@ export default function App() {
                 className="font-semibold underline underline-offset-2 hover:text-[#1B4332] whitespace-nowrap shrink-0"
               >
                 Sign in with Google
+              </button>
+            </div>
+          )}
+
+          {authError && (
+            <div
+              role="alert"
+              className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]"
+            >
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={() => setAuthError(null)}
+                aria-label="Dismiss sign-in error"
+                className="opacity-70 hover:opacity-100"
+              >
+                <X className="h-4 w-4" />
               </button>
             </div>
           )}
