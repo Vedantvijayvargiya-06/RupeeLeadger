@@ -8,8 +8,7 @@ var __export = (target, all) => {
 import express from "express";
 
 // src/lib/firebase-admin.ts
-import { initializeApp, getApps, getApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+import { createVerify } from "node:crypto";
 
 // firebase-applet-config.json
 var firebase_applet_config_default = {
@@ -25,10 +24,120 @@ var firebase_applet_config_default = {
 };
 
 // src/lib/firebase-admin.ts
-var adminApp = getApps().length ? getApp() : initializeApp({
-  projectId: firebase_applet_config_default.projectId
-});
-var adminAuth = getAuth(adminApp);
+var GOOGLE_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+var CLOCK_SKEW_SECONDS = 5;
+var cachedCerts = null;
+var certsExpiresAtMs = 0;
+function base64UrlToBuffer(input) {
+  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = normalized.length % 4;
+  const padded = pad === 0 ? normalized : normalized + "=".repeat(4 - pad);
+  return Buffer.from(padded, "base64");
+}
+function decodeBase64UrlJson(segment) {
+  const text2 = base64UrlToBuffer(segment).toString("utf8");
+  return JSON.parse(text2);
+}
+function parseMaxAgeSeconds(cacheControl) {
+  if (!cacheControl) return 3600;
+  const match = /max-age=(\d+)/i.exec(cacheControl);
+  const parsed = match ? Number(match[1]) : 3600;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 3600;
+}
+async function fetchGooglePublicCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedCerts && now < certsExpiresAtMs) {
+    return cachedCerts;
+  }
+  const res = await fetch(GOOGLE_CERTS_URL, {
+    headers: { Accept: "application/json" }
+  });
+  if (!res.ok) {
+    throw new Error(`Unable to fetch Google public certificates (HTTP ${res.status}).`);
+  }
+  const certs = await res.json();
+  const maxAgeSec = parseMaxAgeSeconds(res.headers.get("cache-control"));
+  cachedCerts = certs;
+  certsExpiresAtMs = now + maxAgeSec * 1e3;
+  return certs;
+}
+function verifyFirebaseIdTokenWithCerts(token, certs, projectId, nowSeconds = Math.floor(Date.now() / 1e3)) {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed token.");
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  if (header.alg !== "RS256") {
+    throw new Error("Unsupported token algorithm.");
+  }
+  if (!header.kid || typeof header.kid !== "string") {
+    throw new Error("Token is missing key identifier (kid).");
+  }
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    const err = new Error("Unknown signing key identifier.");
+    err.code = "UNKNOWN_KID";
+    throw err;
+  }
+  const verifier = createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const signature = base64UrlToBuffer(signatureB64);
+  if (!verifier.verify(certPem, signature)) {
+    throw new Error("Invalid token signature.");
+  }
+  const payload = decodeBase64UrlJson(payloadB64);
+  const expectedIssuer = `https://securetoken.google.com/${projectId}`;
+  if (payload["aud"] !== projectId) {
+    throw new Error("Invalid token audience.");
+  }
+  if (payload["iss"] !== expectedIssuer) {
+    throw new Error("Invalid token issuer.");
+  }
+  if (typeof payload["sub"] !== "string" || payload["sub"].length === 0 || payload["sub"].length > 128) {
+    throw new Error("Invalid token subject.");
+  }
+  const exp = payload["exp"];
+  const iat = payload["iat"];
+  if (typeof exp !== "number" || !Number.isFinite(exp) || exp + CLOCK_SKEW_SECONDS <= nowSeconds) {
+    throw new Error("Token has expired.");
+  }
+  if (typeof iat !== "number" || !Number.isFinite(iat) || iat - CLOCK_SKEW_SECONDS > nowSeconds) {
+    throw new Error("Token issued-at time is invalid.");
+  }
+  const authTime = payload["auth_time"];
+  if (authTime !== void 0 && (typeof authTime !== "number" || authTime - CLOCK_SKEW_SECONDS > nowSeconds)) {
+    throw new Error("Token auth_time is invalid.");
+  }
+  return {
+    ...payload,
+    uid: payload["sub"],
+    sub: payload["sub"],
+    aud: projectId,
+    iss: expectedIssuer,
+    exp,
+    iat,
+    email: typeof payload["email"] === "string" ? payload["email"] : void 0,
+    email_verified: typeof payload["email_verified"] === "boolean" ? payload["email_verified"] : void 0,
+    name: typeof payload["name"] === "string" ? payload["name"] : void 0,
+    picture: typeof payload["picture"] === "string" ? payload["picture"] : void 0
+  };
+}
+var adminAuth = {
+  async verifyIdToken(token) {
+    const certs = await fetchGooglePublicCerts(false);
+    try {
+      return verifyFirebaseIdTokenWithCerts(token, certs, firebase_applet_config_default.projectId);
+    } catch (error) {
+      if (error?.code === "UNKNOWN_KID") {
+        const refreshed = await fetchGooglePublicCerts(true);
+        return verifyFirebaseIdTokenWithCerts(token, refreshed, firebase_applet_config_default.projectId);
+      }
+      throw error;
+    }
+  }
+};
 
 // src/middleware/auth.ts
 var requireAuth = async (req, res, next) => {

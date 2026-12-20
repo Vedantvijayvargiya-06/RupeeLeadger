@@ -215,3 +215,66 @@ test('CSV export neutralizes formula injection and escapes quotes/commas', () =>
   assert.equal(lines[0], 'Date,Title,Category,Amount (INR),Notes');
   assert.ok(lines[3].includes("'=SUM(A1:A5)"));
 });
+
+test('verifyFirebaseIdTokenWithCerts validates signature and Firebase claims', async () => {
+  const { generateKeyPairSync, createSign } = await import('node:crypto');
+  const { verifyFirebaseIdTokenWithCerts } = await import('./firebase-admin.ts');
+
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const projectId = 'rupeeledger-test';
+  const now = 1_797_800_000;
+
+  const signJwt = (header: object, payload: object) => {
+    const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const s = createSign('RSA-SHA256').update(`${h}.${p}`).sign(privateKey).toString('base64url');
+    return `${h}.${p}.${s}`;
+  };
+
+  const valid = signJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      sub: 'user-123',
+      iat: now - 10,
+      exp: now + 3600,
+      email: 'alice@example.com',
+      name: 'Alice',
+    },
+  );
+  const verified = verifyFirebaseIdTokenWithCerts(valid, { 'kid-1': pubPem }, projectId, now);
+  assert.equal(verified.uid, 'user-123');
+  assert.equal(verified.email, 'alice@example.com');
+
+  // Expired token rejected
+  const expired = signJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    { aud: projectId, iss: `https://securetoken.google.com/${projectId}`, sub: 'user-123', iat: now - 100, exp: now - 20 },
+  );
+  assert.throws(() => verifyFirebaseIdTokenWithCerts(expired, { 'kid-1': pubPem }, projectId, now));
+
+  // Wrong audience rejected
+  const wrongAud = signJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    { aud: 'other-project', iss: `https://securetoken.google.com/${projectId}`, sub: 'user-123', iat: now - 10, exp: now + 100 },
+  );
+  assert.throws(() => verifyFirebaseIdTokenWithCerts(wrongAud, { 'kid-1': pubPem }, projectId, now));
+
+  // Tampered payload rejected
+  const [h, p, s] = valid.split('.');
+  const tamperedPayload = Buffer.from(
+    JSON.stringify({
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      sub: 'attacker-999',
+      iat: now - 10,
+      exp: now + 3600,
+    }),
+  ).toString('base64url');
+  assert.notEqual(p, tamperedPayload);
+  assert.throws(() =>
+    verifyFirebaseIdTokenWithCerts(`${h}.${tamperedPayload}.${s}`, { 'kid-1': pubPem }, projectId, now),
+  );
+});
