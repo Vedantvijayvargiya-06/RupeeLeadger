@@ -51,12 +51,20 @@ const ALLOWED_SORTS = new Set<ExpenseFilters['sortBy']>([
 ]);
 
 let defaultCategoriesEnsured = false;
+let ensureCategoriesInFlight: Promise<void> | null = null;
 
 async function ensureCategoriesReady() {
-  if (!defaultCategoriesEnsured) {
-    await ensureDefaultCategories();
-    defaultCategoriesEnsured = true;
+  if (defaultCategoriesEnsured) return;
+  if (!ensureCategoriesInFlight) {
+    ensureCategoriesInFlight = ensureDefaultCategories()
+      .then(() => {
+        defaultCategoriesEnsured = true;
+      })
+      .finally(() => {
+        ensureCategoriesInFlight = null;
+      });
   }
+  await ensureCategoriesInFlight;
 }
 
 async function resolveCurrentUser(req: AuthRequest) {

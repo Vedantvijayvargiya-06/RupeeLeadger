@@ -365,9 +365,71 @@ async function deleteUserAccount(userId) {
     throw toDbError("Database account deletion failed", error);
   }
 }
+function isUndefinedTableError(error) {
+  let current = error;
+  while (current && typeof current === "object") {
+    if (current.code === "42P01") return true;
+    current = current.cause;
+  }
+  return false;
+}
+async function createMissingTables() {
+  await db.execute(sql2`
+    CREATE TABLE IF NOT EXISTS "users" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "uid" text NOT NULL UNIQUE,
+      "email" varchar(255) NOT NULL,
+      "display_name" varchar(120),
+      "photo_url" text,
+      "currency" varchar(3) DEFAULT 'INR' NOT NULL,
+      "monthly_budget" numeric(12, 2),
+      "status" varchar(24) DEFAULT 'active' NOT NULL,
+      "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+      "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+    )
+  `);
+  await db.execute(sql2`
+    CREATE TABLE IF NOT EXISTS "categories" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer REFERENCES "users"("id") ON DELETE CASCADE,
+      "name" varchar(40) NOT NULL,
+      "is_default" boolean DEFAULT false NOT NULL,
+      "color_token" varchar(24) DEFAULT 'slate' NOT NULL,
+      "created_at" timestamp with time zone DEFAULT now() NOT NULL
+    )
+  `);
+  await db.execute(sql2`
+    CREATE TABLE IF NOT EXISTS "expenses" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+      "category_id" integer NOT NULL REFERENCES "categories"("id") ON DELETE RESTRICT,
+      "title" varchar(50) NOT NULL,
+      "amount" numeric(12, 2) NOT NULL,
+      "expense_date" date NOT NULL,
+      "notes" text,
+      "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+      "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+      CONSTRAINT "expenses_amount_positive_check" CHECK ("amount" > 0 AND "amount" <= 10000000.00)
+    )
+  `);
+  await db.execute(sql2`CREATE UNIQUE INDEX IF NOT EXISTS "users_email_idx" ON "users" ("email")`);
+  await db.execute(sql2`CREATE INDEX IF NOT EXISTS "categories_user_id_idx" ON "categories" ("user_id")`);
+  await db.execute(sql2`CREATE UNIQUE INDEX IF NOT EXISTS "categories_default_name_idx" ON "categories" ("name") WHERE "user_id" IS NULL`);
+  await db.execute(sql2`CREATE UNIQUE INDEX IF NOT EXISTS "categories_user_name_idx" ON "categories" ("user_id", "name") WHERE "user_id" IS NOT NULL`);
+  await db.execute(sql2`CREATE INDEX IF NOT EXISTS "expenses_user_id_idx" ON "expenses" ("user_id")`);
+  await db.execute(sql2`CREATE INDEX IF NOT EXISTS "expenses_user_date_idx" ON "expenses" ("user_id", "expense_date")`);
+  await db.execute(sql2`CREATE INDEX IF NOT EXISTS "expenses_user_category_idx" ON "expenses" ("user_id", "category_id")`);
+}
 async function ensureDefaultCategories() {
   try {
-    const existing = await db.select({ name: categories.name }).from(categories).where(isNull(categories.userId));
+    let existing;
+    try {
+      existing = await db.select({ name: categories.name }).from(categories).where(isNull(categories.userId));
+    } catch (error) {
+      if (!isUndefinedTableError(error)) throw error;
+      await createMissingTables();
+      existing = await db.select({ name: categories.name }).from(categories).where(isNull(categories.userId));
+    }
     const existingNames = new Set(existing.map((c) => c.name));
     const missing = DEFAULT_CATEGORIES.filter((c) => !existingNames.has(c.name));
     if (missing.length > 0) {
@@ -889,11 +951,17 @@ var ALLOWED_SORTS = /* @__PURE__ */ new Set([
   "title_asc"
 ]);
 var defaultCategoriesEnsured = false;
+var ensureCategoriesInFlight = null;
 async function ensureCategoriesReady() {
-  if (!defaultCategoriesEnsured) {
-    await ensureDefaultCategories();
-    defaultCategoriesEnsured = true;
+  if (defaultCategoriesEnsured) return;
+  if (!ensureCategoriesInFlight) {
+    ensureCategoriesInFlight = ensureDefaultCategories().then(() => {
+      defaultCategoriesEnsured = true;
+    }).finally(() => {
+      ensureCategoriesInFlight = null;
+    });
   }
+  await ensureCategoriesInFlight;
 }
 async function resolveCurrentUser(req) {
   await ensureCategoriesReady();
