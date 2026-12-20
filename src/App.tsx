@@ -100,8 +100,11 @@ export default function App() {
 
       if (!meRes.ok || !catRes.ok || !expRes.ok) {
         const failedRes = !meRes.ok ? meRes : !catRes.ok ? catRes : expRes;
-        const body = await failedRes.json().catch(() => ({}));
-        throw new Error(body.error ?? 'Failed to load your workspace.');
+        const failedPath = !meRes.ok ? '/api/me' : !catRes.ok ? '/api/categories' : '/api/expenses';
+        const body = await failedRes.json().catch(() => null);
+        throw new Error(
+          body?.error ?? `Failed to load your workspace (${failedPath} returned HTTP ${failedRes.status}).`,
+        );
       }
 
       const meData = await meRes.json();
