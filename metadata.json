@@ -1,0 +1,6 @@
+{
+  "name": "RupeeLedger",
+  "description": "Personal INR expense tracker with persistent PostgreSQL storage, private accounts, category analytics, monthly reports, and CSV export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
